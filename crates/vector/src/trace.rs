@@ -26,12 +26,23 @@ type P = (f64, f64);
 /// Traces the 0.5 iso-contours of `values` (row-major over `rect`, values outside read as
 /// `outside`) and fits curves within `tolerance` px.
 pub fn trace_mask(values: &[f32], rect: Rect, outside: f32, tolerance: f64) -> Path {
+    trace_with_window(values, rect, outside, tolerance, MASK_WINDOW, false)
+}
+
+/// Fit a stroke contour without turning individual pixel steps into corners.
+/// Keep fractional anchors and use a wider tangent window only on large contours.
+pub fn trace_stroke(values: &[f32], rect: Rect) -> Path {
+    trace_with_window(values, rect, 0.0, 1.25, 7.0, true)
+}
+
+fn trace_with_window(values: &[f32], rect: Rect, outside: f32, tolerance: f64, window: f64, straighten: bool) -> Path {
     let loops = contours(values, rect, outside);
     let mut subpaths = Vec::new();
     // `contours` only returns loops of three or more points.
     for (i, lp) in loops.iter().enumerate() {
         // Fit to half the tolerance: the worst point may deviate by the full amount only rarely.
-        let mut s = fit_closed(lp, (tolerance * 0.5).max(0.05), MASK_WINDOW);
+        let window = window.min((lp.len() as f64 / 12.0).max(MASK_WINDOW));
+        let mut s = fit_closed(lp, (tolerance * 0.5).max(0.05), window, straighten);
         s.op = if i == 0 { PathOp::Combine } else { PathOp::Exclude };
         subpaths.push(s);
     }
@@ -366,12 +377,13 @@ fn corners(lp: &[P], window: f64, closed: bool, turn_deg: f64) -> Vec<usize> {
 }
 
 /// Fits a closed loop with cubic Béziers; `window` is the corner detection window.
-fn fit_closed(lp: &[P], tol: f64, window: f64) -> Subpath {
+fn fit_closed(lp: &[P], tol: f64, window: f64, straighten: bool) -> Subpath {
     let n = lp.len();
     if n < 3 || lp.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
         return Subpath { closed: true, knots: Vec::new(), op: PathOp::Combine };
     }
-    let cs = corners(lp, window, true, MASK_CORNER_TURN);
+    let turn = if straighten { 22.0 } else { MASK_CORNER_TURN };
+    let cs = corners(lp, window, true, turn);
     let mut segs: Vec<[P; 4]> = Vec::new();
     let mut corner_at_start: Vec<bool> = Vec::new();
     if cs.is_empty() {
@@ -395,6 +407,15 @@ fn fit_closed(lp: &[P], tol: f64, window: f64) -> Subpath {
                 }
             }
             let m = pts.len();
+            // Keep both corner anchors fixed. A long, nearly straight run needs no
+            // cubic handles that could amplify the staircase at either endpoint.
+            if straighten && straight_run(&pts, tol.max(0.9)) {
+                let start = pts[0];
+                let end = pts[m - 1];
+                segs.push([start, start, end, end]);
+                corner_at_start.push(true);
+                continue;
+            }
             let t1 = norm(sub(pts[1.min(m - 1)], pts[0]));
             let t2 = norm(sub(pts[m.saturating_sub(2)], pts[m - 1]));
             let before = segs.len();
@@ -414,6 +435,21 @@ fn fit_closed(lp: &[P], tol: f64, window: f64) -> Subpath {
     Subpath { closed: true, knots, op: PathOp::Combine }
 }
 
+fn straight_run(points: &[P], tolerance: f64) -> bool {
+    let start = points[0];
+    let chord = sub(points[points.len() - 1], start);
+    let length = len(chord);
+    if length < 8.0 {
+        return false;
+    }
+    let direction = norm(chord);
+    points.iter().all(|&point| {
+        let offset = sub(point, start);
+        let along = dot(offset, direction);
+        let across = offset.0 * direction.1 - offset.1 * direction.0;
+        (0.0..=length + 1e-8).contains(&along) && across.abs() <= tolerance
+    })
+}
 /// The closed loop `lp` of [`contours`] as few whole-pixel anchors as `tol` allows. A wide search for corners sees past
 /// the pixel steps of a hard edge but misses the corners of a part narrower than itself, so narrower ones are tried
 /// too, and the fit with the fewest anchors is taken.

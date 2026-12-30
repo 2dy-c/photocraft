@@ -46,6 +46,8 @@ pub struct DocState {
     /// Original filename supplied when this document was admitted from bytes, when it has no path.
     /// Transient session metadata, not part of the document or its history.
     pub source_filename: Option<String>,
+    /// Original curve and its selection snapshot for vector-based Edit Stroke.
+    pub(crate) selection_curve: Option<Arc<(photocraft_doc::Path, photocraft_raster::Surface)>>,
     /// Original native RAW file buffer, taken once by interactive open completion before development.
     pub opening_raw_source: Option<Arc<Vec<u8>>>,
     /// The file an Edit Contents document's contents were embedded from, when it has no `path` of
@@ -378,6 +380,7 @@ impl DocState {
             layer_anchor: active_layer,
             path,
             source_filename: None,
+            selection_curve: None,
             opening_raw_source: None,
             link_base: None,
             source_read_only: false,

@@ -884,6 +884,15 @@ pub(super) fn path_to_selection(s: &mut Session, p: &Value) -> Result<Value> {
         };
         Ok(doc.selection.is_some())
     })?;
+    if let Some(state) = s.active_mut() {
+        state.selection_curve = if selected && aa && feather == 0.0 && mode_beside(mode, had_selection) == SelectionMode::Replace
+            && path.subpaths.len() == 1 && !path.inverted
+        {
+            state.doc.selection.clone().map(|mask| std::sync::Arc::new((path, mask)))
+        } else {
+            None
+        };
+    }
     Ok(json!({ "selected": selected }))
 }
 

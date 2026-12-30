@@ -51,3 +51,26 @@ fn largest_within(mut m: Vec<f32>, pad: usize, (w, h): (usize, usize), reach_sq:
     }
     out
 }
+
+/// Rasterize the original contour, closing open paths as Make Selection does.
+pub(super) fn curve_band(path: &photocraft_doc::Path, canvas: photocraft_geom::Rect, width: usize, location: &str) -> photocraft_raster::Surface {
+    use photocraft_vector as vector;
+    let mut outline = path.clone();
+    outline.subpaths[0].closed = true;
+    let sided = matches!(location, "inside" | "outside");
+    let style = vector::StrokeStyle {
+        width: width as f64 * if sided { 2.0 } else { 1.0 },
+        join: photocraft_doc::LineJoin::Miter,
+        ..Default::default()
+    };
+    let stroke = vector::stroke_rasterizer(&outline, &style, vector::DEFAULT_TOLERANCE);
+    let area = stroke.pixel_bounds().unwrap_or_default().intersect(&canvas);
+    let mut coverage = stroke.render(area);
+    if sided {
+        let fill = vector::fill_rasterizer(path, vector::DEFAULT_TOLERANCE).render(area);
+        for (value, inside) in coverage.iter_mut().zip(fill) {
+            *value *= if location == "inside" { inside } else { 1.0 - inside };
+        }
+    }
+    photocraft_algo::selection::mask_to_surface(&coverage, area)
+}

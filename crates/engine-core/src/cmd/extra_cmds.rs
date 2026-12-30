@@ -248,68 +248,92 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     // Stroke keeps its layer behavior for channel views; an explicit mask edits that mask.
     let pixels = Value::Null;
     let target = if crate::commands::is_mask_target(p) { p } else { &pixels };
+    let curve = s.active().and_then(|state| state.selection_curve.clone());
     s.edit("Stroke", |doc, _| {
         let canvas = doc.bounds();
-        let (w, h) = (canvas.width() as usize, canvas.height() as usize);
-        let from_layer = doc.selection.is_none();
-        let edge = match &doc.selection {
-            Some(m) => sel::mask_from_surface(Some(m), canvas),
-            None => {
-                let (surf, _) = crate::channel_cmds::target_surface(doc, Some(id), target)?;
-                if crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels
-                    && surf.format().alpha
-                    && surf.default_pixel().last() == Some(&0.0)
-                    && surf.covered_bounds().is_empty()
-                {
-                    return Err(EngineError::Other(NOTHING_TO_STROKE.into()));
-                }
-                let mut px = vec![[0.0f32; 4]; w * h];
-                surf.read_rgba_into(canvas, &mut px);
-                px.iter().map(|p| p[3]).collect()
+        let vector_band = curve.as_ref().filter(|source| {
+            doc.selection.as_ref().is_some_and(|mask| mask.same_pixels(&source.1))
+        }).map(|source| stroke_band::curve_band(&source.0, doc.bounds(), width, &location));
+        // A selection loaded from pixels has no original path. Fit the half-coverage contour
+        // before offsetting it, so the stroke does not inherit the mask's pixel steps.
+        let vector_band = vector_band.or_else(|| {
+            let mask = doc.selection.as_ref()?;
+            let area = mask.content_bounds().intersect(&canvas);
+            if area.is_empty() || u64::from(area.width()) * u64::from(area.height()) > 64 * 1024 * 1024 {
+                return None;
             }
-        };
-        // Past the canvas nothing is selected, so the canvas edge is a selection edge like any
-        // other (Select All, then Stroke › Inside, frames the canvas): stroke on a padded copy.
-        let pad = width + 1;
-        let (pw, ph) = (w + 2 * pad, h + 2 * pad);
-        let mut padded = vec![0.0f32; pw * ph];
-        for (row, src) in padded.chunks_exact_mut(pw).skip(pad).zip(edge.chunks_exact(w.max(1))) {
-            if let Some(dst) = row.get_mut(pad..pad + w) {
-                dst.copy_from_slice(src);
+            let values = sel::mask_from_surface(Some(mask), area);
+            if !values.iter().any(|&v| v > 0.0 && v < 1.0) {
+                return None;
             }
-        }
-        // Whole-pixel bands, fully opaque: Center puts the odd pixel inside (1 px is all inside).
-        let (out_px, in_px) = match location.as_str() {
-            "inside" => (0, width),
-            "outside" => (width, 0),
-            _ => (width / 2, width.div_ceil(2)),
-        };
-        // A hard-edged selection strokes hard, matching Photoshop pixel for pixel on curves:
-        // outside, a pixel is stroked when its centre is less than width + 1 from a selected
-        // pixel's; inside, less than width + ½ from an unselected pixel's (fitted to Photoshop's
-        // strokes of a 14 px circle: 6 px Outside; 3, 5 and 6 px Inside). Both give whole
-        // pixels on straight edges. Soft selections keep soft edges; a layer's own partly
-        // transparent edge is weighted by its alpha (#26654).
-        let hard = padded.iter().all(|v| *v <= 0.0 || *v >= 1.0);
-        let band: Vec<f32> = if from_layer && !hard {
-            stroke_band::layer_edge_band(&padded, pad, (w, h), out_px, in_px)
+            let path = photocraft_vector::trace::trace_stroke(&values, area);
+            (!path.is_empty()).then(|| stroke_band::curve_band(&path, canvas, width, &location))
+        });
+        let band = if let Some(band) = vector_band {
+            band
         } else {
-            let in_r = if hard && in_px > 0 { in_px as f32 - 0.5 } else { in_px as f32 };
-            let mut outer = sel::expand(&padded, pw, ph, out_px as f32);
-            let mut inner = sel::contract(&padded, pw, ph, in_r);
-            if hard {
-                outer.iter_mut().for_each(|v| *v = if *v > 0.0 { 1.0 } else { 0.0 });
-                inner.iter_mut().for_each(|v| *v = if *v >= 1.0 { 1.0 } else { 0.0 });
+
+            let (w, h) = (canvas.width() as usize, canvas.height() as usize);
+            let from_layer = doc.selection.is_none();
+            let edge = match &doc.selection {
+                Some(m) => sel::mask_from_surface(Some(m), canvas),
+                None => {
+                    let (surf, _) = crate::channel_cmds::target_surface(doc, Some(id), target)?;
+                    if crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels
+                        && surf.format().alpha
+                        && surf.default_pixel().last() == Some(&0.0)
+                        && surf.covered_bounds().is_empty()
+                    {
+                        return Err(EngineError::Other(NOTHING_TO_STROKE.into()));
+                    }
+                    let mut px = vec![[0.0f32; 4]; w * h];
+                    surf.read_rgba_into(canvas, &mut px);
+                    px.iter().map(|p| p[3]).collect()
+                }
+            };
+            // Past the canvas nothing is selected, so the canvas edge is a selection edge like any
+            // other (Select All, then Stroke › Inside, frames the canvas): stroke on a padded copy.
+            let pad = width + 1;
+            let (pw, ph) = (w + 2 * pad, h + 2 * pad);
+            let mut padded = vec![0.0f32; pw * ph];
+            for (row, src) in padded.chunks_exact_mut(pw).skip(pad).zip(edge.chunks_exact(w.max(1))) {
+                if let Some(dst) = row.get_mut(pad..pad + w) {
+                    dst.copy_from_slice(src);
+                }
             }
-            outer
-                .chunks_exact(pw)
-                .zip(inner.chunks_exact(pw))
-                .skip(pad)
-                .take(h)
-                .flat_map(|(o, i)| o.iter().zip(i).skip(pad).take(w).map(|(o, i)| (o - i).clamp(0.0, 1.0)))
-                .collect()
+            // Whole-pixel bands, fully opaque: Center puts the odd pixel inside (1 px is all inside).
+            let (out_px, in_px) = match location.as_str() {
+                "inside" => (0, width),
+                "outside" => (width, 0),
+                _ => (width / 2, width.div_ceil(2)),
+            };
+            // A hard-edged selection strokes hard, matching Photoshop pixel for pixel on curves:
+            // outside, a pixel is stroked when its centre is less than width + 1 from a selected
+            // pixel's; inside, less than width + ½ from an unselected pixel's (fitted to Photoshop's
+            // strokes of a 14 px circle: 6 px Outside; 3, 5 and 6 px Inside). Both give whole
+            // pixels on straight edges. Soft selections keep soft edges; a layer's own partly
+            // transparent edge is weighted by its alpha (#26654).
+            let hard = padded.iter().all(|v| *v <= 0.0 || *v >= 1.0);
+            let band: Vec<f32> = if from_layer && !hard {
+                stroke_band::layer_edge_band(&padded, pad, (w, h), out_px, in_px)
+            } else {
+                let in_r = if hard && in_px > 0 { in_px as f32 - 0.5 } else { in_px as f32 };
+                let mut outer = sel::expand(&padded, pw, ph, out_px as f32);
+                let mut inner = sel::contract(&padded, pw, ph, in_r);
+                if hard {
+                    outer.iter_mut().for_each(|v| *v = if *v > 0.0 { 1.0 } else { 0.0 });
+                    inner.iter_mut().for_each(|v| *v = if *v >= 1.0 { 1.0 } else { 0.0 });
+                }
+                outer
+                    .chunks_exact(pw)
+                    .zip(inner.chunks_exact(pw))
+                    .skip(pad)
+                    .take(h)
+                    .flat_map(|(o, i)| o.iter().zip(i).skip(pad).take(w).map(|(o, i)| (o - i).clamp(0.0, 1.0)))
+                    .collect()
+            };
+            sel::mask_to_surface(&band, canvas)
         };
-        let band = sel::mask_to_surface(&band, canvas);
         let (surf, lock) = crate::channel_cmds::target_surface(doc, Some(id), target)?;
         let area = band.content_bounds().intersect(&canvas);
         if !area.is_empty() {
