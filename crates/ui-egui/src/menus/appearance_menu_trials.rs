@@ -81,7 +81,7 @@ fn a_language_fired_from_the_menu_is_saved() {
     // A language other than English where the build has the catalogs; English (from Automatic) where it has only that.
     let code = crate::i18n::Lang::all().map(crate::i18n::Lang::code).find(|code| *code != "en").unwrap_or("en");
     let mut h = harness();
-    assert_eq!(h.state().session.prefs().interface.language, "auto");
+    assert_eq!(h.state().session.prefs().interface.language, "zh-hans");
     let row = CommandRef::with_params(LANGUAGE_COMMAND, serde_json::json!({"lang": code}));
     assert!(fire(&h.ctx.clone(), row, FireSource::Menu), "the runtime takes the menu's language row");
     settle(&mut h);

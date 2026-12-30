@@ -1,12 +1,12 @@
 //! Give the OS's UI-language preferences to the test hook (the test build of `i18n` does not read the
-//! platform) and check that the first-launch Auto path resolves them as the app does.
+//! platform) and check that explicitly choosing Auto resolves them as the app does.
 #![cfg(not(target_arch = "wasm32"))]
 
 use egui_kittest::{Harness, kittest::Queryable};
 use photocraft_ui_egui::{PhotocraftApp, i18n};
 
 #[test]
-fn native_first_launch_follows_os_ui_preferences() {
+fn native_auto_follows_os_ui_preferences() {
     let tags: Vec<String> = match std::env::var("PHOTOCRAFT_LOCALE").ok().filter(|tag| !tag.trim().is_empty()) {
         Some(tag) => vec![tag],
         None => sys_locale::get_locales().take(64).collect(),
@@ -26,7 +26,9 @@ fn native_first_launch_follows_os_ui_preferences() {
                 craft::ui::testing::windows::set_os(&cc.egui_ctx, craft::host::target::Os::Linux);
             }
             crate::longer_scratch_wait();
-            PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), Default::default())
+            let mut session = photocraft_engine::Session::new();
+            session.execute("prefs.set", serde_json::json!({"path":"interface.language","value":"auto"})).unwrap();
+            PhotocraftApp::with_context(cc.egui_ctx.clone(), session, Default::default())
         });
         h.run_steps(4);
         assert_eq!(h.state().session.prefs().interface.language, "auto");
